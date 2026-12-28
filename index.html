@@ -155,6 +155,15 @@
     let handsFree = false;
     let mode = 'idle'; // 'idle' | 'wake' | 'command' | 'manual'
     let rec = null;
+    let recActive = false;
+    let restartTimer = null;
+
+    function clearRestartTimer() {
+      if (restartTimer) {
+        clearTimeout(restartTimer);
+        restartTimer = null;
+      }
+    }
 
     function loadVoices() {
       if (!('speechSynthesis' in window)) return;
@@ -195,7 +204,12 @@
         if (onDone) onDone();
         return;
       }
+      clearRestartTimer();
       stopSpeech();
+      if (rec && recActive) {
+        try { rec.stop(); } catch (_) {}
+      }
+
       const u = new SpeechSynthesisUtterance(text);
       const v =
         voices.find(x => x.lang === 'en-IN') ||
@@ -252,13 +266,13 @@
         listenBtn.type = 'button';
         listenBtn.className = 'mini-btn';
         listenBtn.textContent = '🔊 Listen';
-        listenBtn.onclick = () => speak(options.speakText, 0.95);
+        listenBtn.onclick = () => speak(options.speakText, 0.95, resumeWakeIfNeeded);
 
         const slowBtn = document.createElement('button');
         slowBtn.type = 'button';
         slowBtn.className = 'mini-btn';
         slowBtn.textContent = '🐢 Slow';
-        slowBtn.onclick = () => speak(options.speakText, 0.72);
+        slowBtn.onclick = () => speak(options.speakText, 0.72, resumeWakeIfNeeded);
 
         actions.append(listenBtn, slowBtn);
         div.appendChild(actions);
@@ -268,25 +282,45 @@
       chatEl.scrollTop = chatEl.scrollHeight;
     }
 
-    function safeStartRec(nextMode, continuous) {
-      if (!rec || isSpeaking || isSending) return;
-      mode = nextMode;
-      rec.continuous = continuous;
-      rec.interimResults = nextMode === 'wake';
-      try {
-        rec.stop();
-      } catch (_) {}
-      setTimeout(() => {
-        if (isSpeaking || isSending) return;
+    function scheduleRestart(delayMs = 400) {
+      clearRestartTimer();
+      if (!rec || !handsFree || isSpeaking || isSending) return;
+      restartTimer = setTimeout(() => {
+        if (!rec || !handsFree || isSpeaking || isSending || recActive) return;
+        mode = 'wake';
+        rec.continuous = true;
+        rec.interimResults = true;
         try {
           rec.start();
         } catch (_) {}
-      }, 140);
+      }, delayMs);
+    }
+
+    function startCommandListen(nextMode = 'command') {
+      if (!rec || isSpeaking || isSending) return;
+      clearRestartTimer();
+      mode = nextMode;
+      rec.continuous = false;
+      rec.interimResults = false;
+
+      const launch = () => {
+        if (recActive || isSpeaking || isSending) return;
+        try {
+          rec.start();
+        } catch (_) {}
+      };
+
+      if (recActive) {
+        try { rec.stop(); } catch (_) {}
+        setTimeout(launch, 250);
+      } else {
+        launch();
+      }
     }
 
     function resumeWakeIfNeeded() {
       if (handsFree && !isSpeaking && !isSending) {
-        safeStartRec('wake', true);
+        scheduleRestart(250);
       } else {
         mode = 'idle';
         micBtn.textContent = '🎤 Speak';
@@ -308,6 +342,7 @@
       const text = (overrideText ?? inputEl.value).trim();
       if (!text || isSending) return;
 
+      clearRestartTimer();
       inputEl.value = '';
       isSending = true;
       sendBtn.disabled = true;
@@ -369,6 +404,7 @@
       rec.maxAlternatives = 1;
 
       rec.onstart = () => {
+        recActive = true;
         if (mode === 'wake') {
           micBtn.textContent = '👂 Listening...';
           statusEl.textContent = 'Hands-Free active — say "Hi Shiva"...';
@@ -385,6 +421,7 @@
         if (mode === 'wake') {
           if (hasWakeWord(transcript)) {
             const remainder = stripWakeWord(transcript);
+            clearRestartTimer();
             playTone(980, 110);
             try { rec.stop(); } catch (_) {}
 
@@ -392,7 +429,7 @@
               sendMessage(remainder);
             } else {
               speak('Yes, I am listening.', 1.0, () => {
-                safeStartRec('command', false);
+                startCommandListen('command');
               });
             }
           }
@@ -406,13 +443,19 @@
       };
 
       rec.onerror = (e) => {
-        if (e.error === 'no-speech' && handsFree && mode === 'wake') return;
+        recActive = false;
+        if (e.error === 'no-speech' || e.error === 'aborted') {
+          if (handsFree && mode === 'wake') scheduleRestart(350);
+          return;
+        }
         statusEl.textContent = 'Mic error: ' + e.error;
+        if (handsFree && e.error === 'network') scheduleRestart(1200);
       };
 
       rec.onend = () => {
-        if (handsFree && !isSpeaking && !isSending && mode === 'wake') {
-          setTimeout(() => safeStartRec('wake', true), 250);
+        recActive = false;
+        if (handsFree && !isSpeaking && !isSending) {
+          scheduleRestart(350);
         } else if (mode !== 'command') {
           micBtn.textContent = '🎤 Speak';
         }
@@ -428,8 +471,9 @@
       handsFreeBtn.textContent = handsFree ? '👂 Wake: ON' : '👂 Wake: OFF';
       if (handsFree) {
         stopSpeech();
-        safeStartRec('wake', true);
+        scheduleRestart(150);
       } else {
+        clearRestartTimer();
         mode = 'idle';
         try { rec && rec.stop(); } catch (_) {}
         micBtn.textContent = '🎤 Speak';
@@ -440,11 +484,12 @@
     micBtn.onclick = () => {
       stopSpeech();
       if (mode === 'command' || mode === 'manual') {
+        clearRestartTimer();
         mode = 'idle';
         try { rec && rec.stop(); } catch (_) {}
         return;
       }
-      safeStartRec('manual', false);
+      startCommandListen('manual');
     };
 
     stopAudioBtn.onclick = () => {
@@ -462,7 +507,7 @@
       handsFree = true;
       handsFreeBtn.textContent = '👂 Wake: ON';
       speak('Shiva online. Say Hi Shiva anytime.', 1.0, () => {
-        safeStartRec('wake', true);
+        scheduleRestart(200);
       });
     };
   </script>
