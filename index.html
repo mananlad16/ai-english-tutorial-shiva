@@ -55,14 +55,9 @@
       border: 1px solid var(--border);
       color: var(--muted);
     }
-    .badge.online {
-      border-color: var(--live);
-      color: #a7f3d0;
-    }
-    .badge.standby {
-      border-color: var(--warn);
-      color: #fde68a;
-    }
+    .badge.online { border-color: var(--live); color: #a7f3d0; }
+    .badge.awake { border-color: #60a5fa; color: #bfdbfe; }
+    .badge.standby { border-color: var(--warn); color: #fde68a; }
     #unlockBar {
       display: none;
       padding: 8px 14px;
@@ -167,7 +162,9 @@
     let isSpeaking = false;
     let isSending = false;
     let handsFree = localStorage.getItem(STORAGE_KEY) !== 'false';
-    let mode = 'idle'; // 'idle' | 'wake' | 'command' | 'manual'
+    let awakeForCommand = false; // true only AFTER "Hi Shiva" is heard
+    let wakeTriggeredAt = 0;
+    let mode = 'idle'; // 'idle' | 'wake' | 'manual'
     let rec = null;
     let recActive = false;
     let restartTimer = null;
@@ -262,7 +259,6 @@
       u.onend = finish;
       u.onerror = finish;
 
-      // Guard against browsers where SpeechSynthesis never fires onend
       const estimatedMs = Math.min(20000, Math.max(2500, text.length * 85));
       speakWatchdog = setTimeout(finish, estimatedMs);
 
@@ -339,21 +335,16 @@
       }, delayMs);
     }
 
-    function startCommandListen(nextMode = 'command') {
+    function startManualListen() {
       if (!rec || isSpeaking || isSending) return;
       clearRestartTimer();
-      mode = nextMode;
+      mode = 'manual';
       rec.continuous = false;
       rec.interimResults = false;
 
       const launch = () => {
         if (recActive || isSpeaking || isSending) return;
-        try {
-          rec.start();
-        } catch (err) {
-          unlockBar.style.display = 'flex';
-          statusEl.textContent = 'Mic start failed: ' + err.message;
-        }
+        try { rec.start(); } catch (_) {}
       };
 
       if (recActive) {
@@ -381,7 +372,7 @@
 
     function stripWakeWord(transcript) {
       return String(transcript || '')
-        .replace(/\b(hi|hey|hello|ok|okay)?\s*(shiva|shivan|siva|jeeva|shiv)\b[:,]?\s*/i, '')
+        .replace(/\b(hi|hey|hello|ok|okay)?\s*(shiva|shivan|siva|jeeva|shiv)\b[:,]?\s*/gi, '')
         .trim();
     }
 
@@ -392,6 +383,7 @@
       clearRestartTimer();
       inputEl.value = '';
       isSending = true;
+      awakeForCommand = false;
       sendBtn.disabled = true;
       addBubble('user', text);
       history.push({ role: 'user', text });
@@ -454,42 +446,52 @@
         recActive = true;
         consecutiveErrors = 0;
         unlockBar.style.display = 'none';
-        setBadge('online', '● Shiva Online');
-        if (mode === 'wake') {
-          micBtn.textContent = '👂 Listening...';
-          statusEl.textContent = 'Shiva is online — say "Hi Shiva"...';
+        if (awakeForCommand) {
+          setBadge('awake', '⚡ Shiva Awake');
+          statusEl.textContent = 'Wake heard — now speak your sentence...';
         } else {
-          micBtn.textContent = '⏹ Stop';
-          statusEl.textContent = 'Listening to your question...';
+          setBadge('online', '● Shiva Online');
+          statusEl.textContent = 'Shiva is online — say "Hi Shiva"...';
         }
+        micBtn.textContent = mode === 'manual' ? '⏹ Stop' : '👂 Listening...';
       };
 
       rec.onresult = (e) => {
         const last = e.results[e.results.length - 1];
         const transcript = last[0].transcript.trim();
+        if (!transcript) return;
 
-        if (mode === 'wake') {
-          if (hasWakeWord(transcript)) {
-            const remainder = stripWakeWord(transcript);
-            clearRestartTimer();
-            playTone(980, 110);
-            try { rec.stop(); } catch (_) {}
-
-            if (remainder.length > 2) {
-              sendMessage(remainder);
-            } else {
-              speak('Yes, I am listening.', 1.0, () => {
-                startCommandListen('command');
-              });
-            }
+        if (mode === 'manual') {
+          if (last.isFinal) {
+            statusEl.textContent = 'Heard: "' + transcript + '"';
+            sendMessage(transcript);
           }
           return;
         }
 
-        if (last.isFinal) {
-          statusEl.textContent = 'Heard: "' + transcript + '"';
-          sendMessage(transcript);
+        // 1) Not awake yet: ONLY listen for "Hi Shiva" — DO NOT send to API
+        if (!awakeForCommand) {
+          if (hasWakeWord(transcript)) {
+            awakeForCommand = true;
+            wakeTriggeredAt = Date.now();
+            playTone(980, 120);
+            setBadge('awake', '⚡ Shiva Awake');
+            statusEl.textContent = 'Wake heard! Now speak your next sentence...';
+          }
+          return;
         }
+
+        // 2) Already awake: ignore the same wake phrase if repeated immediately
+        if (!last.isFinal) return;
+        const cleaned = stripWakeWord(transcript);
+        if (!cleaned && (Date.now() - wakeTriggeredAt) < 2500) return;
+        if (!cleaned) {
+          statusEl.textContent = 'Wake heard! Now speak your sentence...';
+          return;
+        }
+
+        statusEl.textContent = 'Heard: "' + cleaned + '"';
+        sendMessage(cleaned);
       };
 
       rec.onerror = (e) => {
@@ -501,6 +503,7 @@
         consecutiveErrors += 1;
         statusEl.textContent = 'Mic error: ' + e.error;
         if (e.error === 'not-allowed' || e.error === 'service-not-allowed') {
+          awakeForCommand = false;
           unlockBar.style.display = 'flex';
           setBadge('standby', '○ Shiva Standby');
           return;
@@ -515,7 +518,8 @@
         recActive = false;
         if (handsFree && !isSpeaking && !isSending) {
           scheduleRestart(350);
-        } else if (mode !== 'command') {
+        } else if (mode !== 'manual') {
+          awakeForCommand = false;
           micBtn.textContent = '🎤 Speak';
           setBadge('standby', '○ Shiva Standby');
         }
@@ -534,6 +538,7 @@
 
     handsFreeBtn.onclick = () => {
       handsFree = !handsFree;
+      awakeForCommand = false;
       syncHandsFreeUI();
       if (handsFree) {
         stopSpeech();
@@ -550,20 +555,21 @@
 
     unlockBtn.onclick = () => {
       handsFree = true;
+      awakeForCommand = false;
       syncHandsFreeUI();
       unlockBar.style.display = 'none';
-      speak('Shiva online.', 1.0, () => scheduleRestart(150));
+      scheduleRestart(120);
     };
 
     micBtn.onclick = () => {
       stopSpeech();
-      if (mode === 'command' || mode === 'manual') {
+      if (mode === 'manual') {
         clearRestartTimer();
         mode = 'idle';
         try { rec && rec.stop(); } catch (_) {}
         return;
       }
-      startCommandListen('manual');
+      startManualListen();
     };
 
     stopAudioBtn.onclick = () => {
