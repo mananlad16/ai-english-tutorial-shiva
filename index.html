@@ -16,6 +16,7 @@
       --muted: #9ca3af;
       --meta: #a5b4fc;
       --live: #10b981;
+      --warn: #f59e0b;
     }
     * { box-sizing: border-box; }
     body {
@@ -47,6 +48,32 @@
     button { cursor: pointer; }
     button:disabled { opacity: 0.5; cursor: not-allowed; }
     .live-btn { border-color: var(--live); color: #a7f3d0; }
+    .badge {
+      font-size: 12px;
+      padding: 6px 10px;
+      border-radius: 999px;
+      border: 1px solid var(--border);
+      color: var(--muted);
+    }
+    .badge.online {
+      border-color: var(--live);
+      color: #a7f3d0;
+    }
+    .badge.standby {
+      border-color: var(--warn);
+      color: #fde68a;
+    }
+    #unlockBar {
+      display: none;
+      padding: 8px 14px;
+      background: #241f14;
+      border-bottom: 1px solid #5c491b;
+      color: #fde68a;
+      font-size: 13px;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+    }
     #chat {
       flex: 1;
       overflow-y: auto;
@@ -85,31 +112,11 @@
     }
     #input { flex: 1; min-width: 0; }
     .primary { background: var(--accent); border: none; font-weight: 600; }
-    #startGate {
-      position: fixed;
-      inset: 0;
-      background: rgba(15, 17, 23, 0.92);
-      display: flex;
-      flex-direction: column;
-      align-items: center;
-      justify-content: center;
-      gap: 12px;
-      z-index: 20;
-      padding: 20px;
-      text-align: center;
-    }
   </style>
 </head>
 <body>
-  <div id="startGate">
-    <h2 style="margin:0;">Shiva Voice Tutor</h2>
-    <p style="margin:0;color:var(--muted);max-width:360px;">
-      Tap once to unlock browser audio &amp; mic. Say <b>"Hi Shiva"</b> in Hands-Free mode to talk.
-    </p>
-    <button id="activateBtn" class="primary" type="button">⚡ Activate Shiva</button>
-  </div>
-
   <header>
+    <span id="onlineBadge" class="badge standby">○ Shiva Standby</span>
     <select id="lang" aria-label="Native language">
       <option value="Gujarati">Gujarati</option>
       <option value="Hindi">Hindi</option>
@@ -120,13 +127,18 @@
       <option value="Job Interview">Job Interview</option>
       <option value="Travel & Shopping">Travel & Shopping</option>
     </select>
-    <button id="handsFreeBtn" class="live-btn" type="button">👂 Wake: OFF</button>
+    <button id="handsFreeBtn" class="live-btn" type="button">👂 Wake: ON</button>
     <button id="micBtn" type="button">🎤 Speak</button>
     <button id="stopAudioBtn" type="button">⏹ Stop Audio</button>
   </header>
 
+  <div id="unlockBar">
+    <span>Browser blocked auto-mic on load. Tap once to bring Shiva online.</span>
+    <button id="unlockBtn" class="primary mini-btn" type="button">⚡ Enable Mic</button>
+  </div>
+
   <div id="chat"></div>
-  <div id="status">Ready.</div>
+  <div id="status">Starting Shiva...</div>
 
   <footer>
     <input id="input" placeholder="Type or say 'Hi Shiva'..." autocomplete="off" />
@@ -135,6 +147,7 @@
 
   <script>
     const API_URL = 'https://script.google.com/macros/s/AKfycbzmJ-0DXNYk7W0K_ZOhJVYM1XuGXPZLhaIrLFwz1io-INYSww1IwiI5dXWG2ZnVbwiJ/exec';
+    const STORAGE_KEY = 'shiva_hands_free_v1';
 
     const chatEl = document.getElementById('chat');
     const inputEl = document.getElementById('input');
@@ -143,8 +156,9 @@
     const stopAudioBtn = document.getElementById('stopAudioBtn');
     const handsFreeBtn = document.getElementById('handsFreeBtn');
     const micBtn = document.getElementById('micBtn');
-    const activateBtn = document.getElementById('activateBtn');
-    const startGate = document.getElementById('startGate');
+    const unlockBar = document.getElementById('unlockBar');
+    const unlockBtn = document.getElementById('unlockBtn');
+    const onlineBadge = document.getElementById('onlineBadge');
 
     const history = [];
     const SpeechRec = window.SpeechRecognition || window.webkitSpeechRecognition;
@@ -152,16 +166,35 @@
     let voices = [];
     let isSpeaking = false;
     let isSending = false;
-    let handsFree = false;
+    let handsFree = localStorage.getItem(STORAGE_KEY) !== 'false';
     let mode = 'idle'; // 'idle' | 'wake' | 'command' | 'manual'
     let rec = null;
     let recActive = false;
     let restartTimer = null;
+    let speakWatchdog = null;
+    let consecutiveErrors = 0;
+
+    function syncHandsFreeUI() {
+      handsFreeBtn.textContent = handsFree ? '👂 Wake: ON' : '👂 Wake: OFF';
+      localStorage.setItem(STORAGE_KEY, String(handsFree));
+    }
+
+    function setBadge(state, label) {
+      onlineBadge.className = `badge ${state}`;
+      onlineBadge.textContent = label;
+    }
 
     function clearRestartTimer() {
       if (restartTimer) {
         clearTimeout(restartTimer);
         restartTimer = null;
+      }
+    }
+
+    function clearSpeakWatchdog() {
+      if (speakWatchdog) {
+        clearTimeout(speakWatchdog);
+        speakWatchdog = null;
       }
     }
 
@@ -193,6 +226,7 @@
     }
 
     function stopSpeech() {
+      clearSpeakWatchdog();
       if ('speechSynthesis' in window) {
         window.speechSynthesis.cancel();
       }
@@ -206,9 +240,15 @@
       }
       clearRestartTimer();
       stopSpeech();
-      if (rec && recActive) {
-        try { rec.stop(); } catch (_) {}
-      }
+
+      let finished = false;
+      const finish = () => {
+        if (finished) return;
+        finished = true;
+        clearSpeakWatchdog();
+        isSpeaking = false;
+        if (onDone) onDone();
+      };
 
       const u = new SpeechSynthesisUtterance(text);
       const v =
@@ -219,14 +259,13 @@
       u.rate = rate;
       isSpeaking = true;
 
-      u.onend = () => {
-        isSpeaking = false;
-        if (onDone) onDone();
-      };
-      u.onerror = () => {
-        isSpeaking = false;
-        if (onDone) onDone();
-      };
+      u.onend = finish;
+      u.onerror = finish;
+
+      // Guard against browsers where SpeechSynthesis never fires onend
+      const estimatedMs = Math.min(20000, Math.max(2500, text.length * 85));
+      speakWatchdog = setTimeout(finish, estimatedMs);
+
       window.speechSynthesis.speak(u);
     }
 
@@ -282,17 +321,21 @@
       chatEl.scrollTop = chatEl.scrollHeight;
     }
 
-    function scheduleRestart(delayMs = 400) {
+    function scheduleRestart(delayMs = 350) {
       clearRestartTimer();
-      if (!rec || !handsFree || isSpeaking || isSending) return;
+      if (!rec || !handsFree || isSpeaking || isSending || document.hidden) return;
       restartTimer = setTimeout(() => {
-        if (!rec || !handsFree || isSpeaking || isSending || recActive) return;
+        if (!rec || !handsFree || isSpeaking || isSending || recActive || document.hidden) return;
         mode = 'wake';
         rec.continuous = true;
         rec.interimResults = true;
         try {
           rec.start();
-        } catch (_) {}
+        } catch (err) {
+          unlockBar.style.display = 'flex';
+          setBadge('standby', '○ Shiva Standby');
+          statusEl.textContent = 'Tap "Enable Mic" to keep Shiva online.';
+        }
       }, delayMs);
     }
 
@@ -307,7 +350,10 @@
         if (recActive || isSpeaking || isSending) return;
         try {
           rec.start();
-        } catch (_) {}
+        } catch (err) {
+          unlockBar.style.display = 'flex';
+          statusEl.textContent = 'Mic start failed: ' + err.message;
+        }
       };
 
       if (recActive) {
@@ -324,17 +370,18 @@
       } else {
         mode = 'idle';
         micBtn.textContent = '🎤 Speak';
+        setBadge('standby', '○ Shiva Standby');
       }
     }
 
     function hasWakeWord(transcript) {
       const clean = String(transcript || '').toLowerCase().replace(/[^a-z\s]/g, ' ');
-      return /\b(hi|hey|hello|ok|okay)?\s*(shiva|shivan|siva|jeeva)\b/.test(clean);
+      return /\b(hi|hey|hello|ok|okay)?\s*(shiva|shivan|siva|jeeva|shiv)\b/.test(clean);
     }
 
     function stripWakeWord(transcript) {
       return String(transcript || '')
-        .replace(/\b(hi|hey|hello|ok|okay)?\s*(shiva|shivan|siva|jeeva)\b[:,]?\s*/i, '')
+        .replace(/\b(hi|hey|hello|ok|okay)?\s*(shiva|shivan|siva|jeeva|shiv)\b[:,]?\s*/i, '')
         .trim();
     }
 
@@ -405,9 +452,12 @@
 
       rec.onstart = () => {
         recActive = true;
+        consecutiveErrors = 0;
+        unlockBar.style.display = 'none';
+        setBadge('online', '● Shiva Online');
         if (mode === 'wake') {
           micBtn.textContent = '👂 Listening...';
-          statusEl.textContent = 'Hands-Free active — say "Hi Shiva"...';
+          statusEl.textContent = 'Shiva is online — say "Hi Shiva"...';
         } else {
           micBtn.textContent = '⏹ Stop';
           statusEl.textContent = 'Listening to your question...';
@@ -448,8 +498,17 @@
           if (handsFree && mode === 'wake') scheduleRestart(350);
           return;
         }
+        consecutiveErrors += 1;
         statusEl.textContent = 'Mic error: ' + e.error;
-        if (handsFree && e.error === 'network') scheduleRestart(1200);
+        if (e.error === 'not-allowed' || e.error === 'service-not-allowed') {
+          unlockBar.style.display = 'flex';
+          setBadge('standby', '○ Shiva Standby');
+          return;
+        }
+        if (handsFree) {
+          const backoff = Math.min(8000, 1000 * Math.pow(2, consecutiveErrors - 1));
+          scheduleRestart(backoff);
+        }
       };
 
       rec.onend = () => {
@@ -458,6 +517,7 @@
           scheduleRestart(350);
         } else if (mode !== 'command') {
           micBtn.textContent = '🎤 Speak';
+          setBadge('standby', '○ Shiva Standby');
         }
       };
     } else {
@@ -466,19 +526,33 @@
       statusEl.textContent = 'Voice input not supported in this browser.';
     }
 
+    document.addEventListener('visibilitychange', () => {
+      if (!document.hidden && handsFree && !isSpeaking && !isSending) {
+        scheduleRestart(300);
+      }
+    });
+
     handsFreeBtn.onclick = () => {
       handsFree = !handsFree;
-      handsFreeBtn.textContent = handsFree ? '👂 Wake: ON' : '👂 Wake: OFF';
+      syncHandsFreeUI();
       if (handsFree) {
         stopSpeech();
-        scheduleRestart(150);
+        scheduleRestart(120);
       } else {
         clearRestartTimer();
         mode = 'idle';
         try { rec && rec.stop(); } catch (_) {}
         micBtn.textContent = '🎤 Speak';
-        statusEl.textContent = 'Ready.';
+        setBadge('standby', '○ Shiva Standby');
+        statusEl.textContent = 'Wake mode off.';
       }
+    };
+
+    unlockBtn.onclick = () => {
+      handsFree = true;
+      syncHandsFreeUI();
+      unlockBar.style.display = 'none';
+      speak('Shiva online.', 1.0, () => scheduleRestart(150));
     };
 
     micBtn.onclick = () => {
@@ -502,14 +576,16 @@
       if (e.key === 'Enter') sendMessage();
     });
 
-    activateBtn.onclick = () => {
-      startGate.style.display = 'none';
-      handsFree = true;
-      handsFreeBtn.textContent = '👂 Wake: ON';
-      speak('Shiva online. Say Hi Shiva anytime.', 1.0, () => {
-        scheduleRestart(200);
-      });
-    };
+    syncHandsFreeUI();
+    if (handsFree && rec) {
+      scheduleRestart(250);
+      setTimeout(() => {
+        if (!recActive && handsFree) {
+          unlockBar.style.display = 'flex';
+          statusEl.textContent = 'Tap "Enable Mic" once to bring Shiva online.';
+        }
+      }, 1500);
+    }
   </script>
 </body>
 </html>
